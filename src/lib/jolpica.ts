@@ -88,36 +88,51 @@ export type LastYearAtCircuit = {
   pole: QualifyingResult | null;
 };
 
-async function jolpicaOptional<T>(path: string): Promise<T | null> {
-  const response = await fetch(`${JOLPICA}${path}`, {
-    next: { revalidate: 120 },
-    headers: { accept: "application/json" },
-  });
-  if (response.status === 404) return null;
-  if (!response.ok) {
-    throw new Error(`Jolpica ${path} failed (${response.status})`);
+/** Throttling and upstream blips, as opposed to "this race doesn't exist". */
+const TRANSIENT = new Set([403, 408, 425, 429, 500, 502, 503, 504]);
+
+/**
+ * Jolpica throttles bursts, and a single page can fan out half a dozen calls at
+ * once, so a request that fails is usually just unlucky rather than wrong. Retry
+ * those with a widening, jittered gap to pull the retries out of the burst that
+ * caused the throttle in the first place.
+ */
+async function jolpicaFetch(path: string, revalidate: number) {
+  for (let attempt = 0; ; attempt++) {
+    const response = await fetch(`${JOLPICA}${path}`, {
+      next: { revalidate },
+      headers: { accept: "application/json" },
+    });
+    if (response.ok || response.status === 404) return response;
+    if (attempt >= 2 || !TRANSIENT.has(response.status)) return response;
+    await new Promise((resolve) =>
+      setTimeout(resolve, 300 * 2 ** attempt + Math.random() * 200),
+    );
   }
-  return response.json() as Promise<T>;
+}
+
+async function jolpicaOptional<T>(path: string): Promise<T | null> {
+  try {
+    const response = await jolpicaFetch(path, 120);
+    if (!response.ok) return null;
+    return (await response.json()) as T;
+  } catch {
+    return null;
+  }
 }
 
 async function jolpicaSoft<T>(path: string): Promise<T | null> {
   try {
-    const response = await fetch(`${JOLPICA}${path}`, {
-      next: { revalidate: 300 },
-      headers: { accept: "application/json" },
-    });
+    const response = await jolpicaFetch(path, 300);
     if (!response.ok) return null;
-    return response.json() as Promise<T>;
+    return (await response.json()) as T;
   } catch {
     return null;
   }
 }
 
 async function jolpica<T>(path: string): Promise<T> {
-  const response = await fetch(`${JOLPICA}${path}`, {
-    next: { revalidate: 120 },
-    headers: { accept: "application/json" },
-  });
+  const response = await jolpicaFetch(path, 120);
   if (!response.ok) {
     throw new Error(`Jolpica ${path} failed (${response.status})`);
   }
